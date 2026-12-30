@@ -19,7 +19,7 @@ from minissp.retrieval import format_information
 
 TERMINAL_TAGS = ("answer", "question")
 STOP_STRINGS = ["</search>", "</answer>", "</question>"]
-MIN_QUESTION_WORDS = 10
+MIN_QUESTION_WORDS = 8
 MAX_QUESTION_WORDS = 55
 
 _TAG_RE = re.compile(r"</?(" + "|".join(TAGS) + r")>")
@@ -143,7 +143,7 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
         for p in prompts
     ]
     n = len(prompts)
-    completions = [""] * n
+    completions = ["<think>\n"] * n
     info_spans: list[list[tuple[int, int]]] = [[] for _ in range(n)]
     docs_seen: list[list[dict]] = [[] for _ in range(n)]
     searches_used = [0] * n
@@ -193,6 +193,8 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
                         did_wrapup[i] = True
                         completions[i] += wrapup_nudge(role)
                     else:
+                        if completions[i].count(f"<{terminal}>") > completions[i].count(f"</{terminal}>"):
+                            completions[i] += f"</{terminal}>"
                         done[i] = True
 
             if pending:

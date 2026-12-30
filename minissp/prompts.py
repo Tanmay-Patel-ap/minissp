@@ -114,7 +114,7 @@ in any casing or spelling.
 (c) no other entity fits your question, (d) the answer is not leaked.
 
 {_PROPOSER_WORKED_EXAMPLE}{example_block}
-Begin now with <think> for target answer "{answer}".\
+Do NOT emit HTML tags like <br/> or markdown around tags. Output begins inside <think>.\
 """
 
 
@@ -143,7 +143,7 @@ last thing you write.
 Keep the content of <answer> short: just the answer itself (an entity, a date, \
 a number or a short phrase), with no explanation and no full sentence.
 
-Begin now with <think>.\
+Do NOT emit HTML tags like <br/> or markdown around tags. Output begins inside <think>.\
 """
 
 
