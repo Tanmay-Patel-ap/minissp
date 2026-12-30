@@ -236,12 +236,15 @@ def build_policy(cfg: Config, device: str = "cuda", adapter_dir: str | Path | No
     base.gradient_checkpointing_enable()
     base.enable_input_require_grads()
     if adapter_dir is not None:
-        return PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=True), tok
-    lora = LoraConfig(
-        r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=0.05,
-        target_modules=TARGET_MODULES, task_type="CAUSAL_LM",
-    )
-    return get_peft_model(base, lora), tok
+        model = PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=True)
+    else:
+        lora = LoraConfig(
+            r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=0.05,
+            target_modules=TARGET_MODULES, task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(base, lora)
+    model.eval()
+    return model, tok
 
 
 def token_logprobs(model, input_ids, attention_mask, chunk_size: int = 256):

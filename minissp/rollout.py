@@ -154,6 +154,9 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
     tok.padding_side = "left"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    was_training = bool(getattr(model, "training", False))
+    if hasattr(model, "eval"):
+        model.eval()
 
     try:
         for _ in range(max_turns + 2):
@@ -214,6 +217,8 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
                             done[i] = True
     finally:
         tok.padding_side = prev_padding_side
+        if was_training and hasattr(model, "train"):
+            model.train()
 
     trajs: list[Traj] = []
     for i in range(n):

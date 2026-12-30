@@ -377,3 +377,52 @@ def test_ollama_helpers_and_restore_closing_tag():
     oj = OllamaJudge(model="stub")
     assert oj.is_correct("q?", ["a"], "unknown") is False
     assert torch.isfinite(torch.tensor(1.0))
+
+
+def test_run_trajectories_forces_eval_during_generate_and_restores_mode():
+    from minissp.rollout import run_trajectories
+
+    seen_training = []
+
+    class ModeTrackingModel:
+        def __init__(self):
+            self.training = True
+            self.device = "cpu"
+
+        def eval(self):
+            self.training = False
+            return self
+
+        def train(self, mode=True):
+            self.training = mode
+            return self
+
+        def generate(self, **kwargs):
+            seen_training.append(self.training)
+            return torch.cat([kwargs["input_ids"], torch.tensor([[1]])], dim=1)
+
+    class DummyBatch(dict):
+        def to(self, dev):
+            return self
+
+    class TinyTok:
+        padding_side = "right"
+        pad_token = "<p>"
+        pad_token_id = 0
+        eos_token = "<e>"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            return "P"
+
+        def __call__(self, texts, return_tensors=None, padding=False, add_special_tokens=False):
+            return DummyBatch(input_ids=torch.tensor([[1]] * len(texts)))
+
+        def batch_decode(self, ids, skip_special_tokens=True):
+            return ["</think><answer>Paris</answer>"] * len(ids)
+
+    cfg = Config(run_id="r", max_turns_solver=1, max_new_tokens_per_turn=16)
+    model = ModeTrackingModel()
+    trajs = run_trajectories(model, TinyTok(), SimpleNamespace(search=lambda q, topk=3: [[]]), ["q?"], "solver", cfg)
+    assert seen_training == [False]
+    assert model.training is True
+    assert trajs[0].format_valid is True
