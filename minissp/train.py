@@ -33,7 +33,7 @@ from minissp.runtime import (
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 DUMMY_QUESTION = "What is the capital city of France?"
 DUMMY_ANSWER = "Paris"
-MICRO_BATCH = 2
+MICRO_BATCH = 1
 GRAD_CLIP = 1.0
 _FORMAT_FAIL_REASONS = frozenset({"format_invalid", "no_question", "no_search", "empty_search"})
 
@@ -244,9 +244,19 @@ def build_policy(cfg: Config, device: str = "cuda", adapter_dir: str | Path | No
     return get_peft_model(base, lora), tok
 
 
-def token_logprobs(model, input_ids, attention_mask):
-    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1, :].float()
-    return torch.log_softmax(logits, dim=-1).gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+def token_logprobs(model, input_ids, attention_mask, chunk_size: int = 256):
+    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1, :]
+    targets = input_ids[:, 1:]
+    bsz, seqlen, vocab = logits.shape
+    chunks = [
+        -torch.nn.functional.cross_entropy(
+            logits[:, s:s + chunk_size, :].float().reshape(-1, vocab),
+            targets[:, s:s + chunk_size].reshape(-1),
+            reduction="none",
+        ).view(bsz, min(chunk_size, seqlen - s))
+        for s in range(0, seqlen, chunk_size)
+    ]
+    return torch.cat(chunks, dim=1)
 
 
 def k3_kl(logp_policy, logp_ref):
@@ -306,13 +316,16 @@ def _compute_update(model, optimizer, scaler, samples, cfg, micro_batch,
     use_amp = device.type == "cuda"
     scaler_on = scaler is not None and scaler.is_enabled()
 
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     for start in range(0, len(samples), micro_batch):
         ids, attn, mask, adv, weights = pad_batch(samples[start:start + micro_batch], pad_id, device)
         mask = mask[:, 1:]
         with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-            logp = token_logprobs(model, ids, attn)
             with torch.no_grad(), model.disable_adapter():
                 logp_ref = token_logprobs(model, ids, attn)
+            logp = token_logprobs(model, ids, attn)
 
         kl_tok = k3_kl(logp, logp_ref)
         if use_weighted:
