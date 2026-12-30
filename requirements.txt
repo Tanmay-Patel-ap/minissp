@@ -1,5 +1,10 @@
+# Runtime dependencies
 peft>=0.13
 bitsandbytes>=0.44
 faiss-cpu>=1.9
 sentence-transformers>=3.3
 pyahocorasick>=2.0
+
+# Dev / testing dependencies
+pytest>=8
+ruff>=0.7.4

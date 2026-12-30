@@ -7,7 +7,7 @@ it builds a real e5 + FAISS index) the duplicated OpenMP runtime segfaults
 the interpreter on the first torch op that follows a FAISS call. Pinning the
 OpenMP thread count before either library is imported avoids it.
 
-This only affects local test runs on a Mac; Colab (the actual target) has a
+This only affects local test runs on a Mac; Linux/cloud GPUs have a
 single libomp and is unaffected. It must run before torch/faiss are imported,
 which is why it lives at conftest import time rather than in a fixture.
 """

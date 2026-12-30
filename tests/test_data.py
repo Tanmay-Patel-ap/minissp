@@ -2,7 +2,7 @@
 tests/test_data.py
 
 Corpus scoping and the raw readers: the parts of data.py that the Kaggle /
-Colab pipeline depends on before any model is loaded.
+local pipeline depends on before any model is loaded.
 """
 
 from __future__ import annotations

@@ -13,3 +13,6 @@ include = ["minissp*"]
 
 [tool.ruff]
 extend-exclude = [".venv", "venv", "__pycache__"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

@@ -1,33 +1,3 @@
-"""
-minissp/runtime.py
-
-Phase 3 of plan.md (§3.7): the two pieces of run bookkeeping that must be
-boringly correct because a Colab runtime can die between any two lines —
-
-    MetricsWriter(path).write(row)              one validated JSON line, fsynced
-    save_checkpoint(run_dir, ...)               adapter + optimizer + rng + manifest
-    load_checkpoint(run_dir_or_ckpt_dir)        manifest verified BEFORE loading
-
-Checkpoint layout (plan §2 "Drive layout"):
-
-    runs/<run_id>/
-      metrics.jsonl
-      latest                   text file: "00042", written via tmp + os.replace
-      ckpt/step_00042/
-        adapter/               PEFT save_pretrained()
-        optimizer.pt scaler.pt rng.pt
-        replay.jsonl
-        state.json             step, session_id, gpu_name, git_sha, config_hash,
-                               index_sha, judge_name
-        manifest.json          SHA256 of every other file in the directory
-
-`model`, `optimizer` and `scaler` are duck-typed: anything with
-`save_pretrained()` / `state_dict()` respectively works, which is what lets the
-round-trip be tested on CPU without an LLM.
-
-torch is imported inside functions so `import minissp.runtime` stays cheap.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -35,37 +5,42 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# §3.7 metrics
-# ---------------------------------------------------------------------------
-
 METRICS_COLUMNS: tuple[str, ...] = (
-    "step", "session_id",
+    "step", "attempt", "session_id",
     "t_propose", "t_verify", "t_solve", "t_judge", "t_update", "t_ckpt",
-    "rule_pass_rate", "rag_verified_rate",
+    "rule_pass_rate", "rag_verified_rate", "rag_pass_given_rule_pass",
+    "rule_fail_reasons", "exact_turn_match_rate", "avg_question_words",
     "fresh_verified", "replay_filled", "dummy_filled",
-    "solver_acc", "proposer_mean_reward", "frac_groups_nonzero_var",
-    "avg_turns_proposer", "avg_turns_solver", "format_valid_rate",
-    "loss", "kl", "grad_norm", "skipped_update", "judge_errors", "eval_acc",
+    "solver_acc", "solver_acc_real", "proposer_mean_reward", "frac_groups_nonzero_var",
+    "avg_turns_proposer", "avg_turns_solver",
+    "format_valid_rate", "format_valid_proposer", "format_valid_solver",
+    "proposer_samples_used", "solver_samples_used",
+    "loss", "kl", "grad_norm", "skipped_update", "skip_reason", "judge_errors", "eval_acc",
 )
-
 _METRICS_KEYS = frozenset(METRICS_COLUMNS)
+
+LATEST_NAME = "latest"
+CKPT_DIRNAME = "ckpt"
+MANIFEST_NAME = "manifest.json"
+STATE_NAME = "state.json"
+ADAPTER_DIRNAME = "adapter"
+REPLAY_NAME = "replay.jsonl"
+KEEP_LAST = 2
+KEEP_EVERY = 10
 
 
 class MetricsSchemaError(ValueError):
-    """Raised when a metrics row does not match METRICS_COLUMNS exactly."""
+    pass
+
+
+class ManifestError(RuntimeError):
+    pass
 
 
 class MetricsWriter:
-    """Append-only JSONL writer with a fixed, fully-enforced column set.
-
-    Both directions are errors: a missing column means a metric silently
-    stopped being computed, an unknown column means a typo that would never
-    show up in the exported CSV. Neither should be discoverable weeks later.
-    """
-
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,19 +69,10 @@ class MetricsWriter:
     def read_rows(self) -> list[dict]:
         if not self.path.exists():
             return []
-        rows = []
         with open(self.path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    rows.append(json.loads(line))
-        return rows
+            return [json.loads(line) for line in f if line.strip()]
 
     def truncate_after(self, step: int) -> int:
-        """Drops rows with step > `step` (resume reconciliation, plan §3.8).
-
-        Returns the number of rows dropped.
-        """
         rows = self.read_rows()
         kept = [r for r in rows if r.get("step", 0) <= step]
         if len(kept) == len(rows):
@@ -121,10 +87,6 @@ class MetricsWriter:
         return len(rows) - len(kept)
 
 
-# ---------------------------------------------------------------------------
-# hashing / atomic writes
-# ---------------------------------------------------------------------------
-
 def sha256_file(path: str | Path, chunk: int = 65536) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -134,7 +96,6 @@ def sha256_file(path: str | Path, chunk: int = 65536) -> str:
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:
-    """tmp file in the same directory + os.replace, so a reader never sees half."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -145,28 +106,24 @@ def atomic_write_text(path: str | Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _iter_files(root: Path) -> list[Path]:
-    return sorted(p for p in root.rglob("*") if p.is_file())
+def _write_json_synced(path: Path, obj, **kwargs) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, **kwargs)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def build_manifest(ckpt_dir: str | Path) -> dict:
-    """SHA256 of every file in the checkpoint dir except manifest.json itself."""
     ckpt_dir = Path(ckpt_dir)
     files = {}
-    for p in _iter_files(ckpt_dir):
+    for p in sorted(x for x in ckpt_dir.rglob("*") if x.is_file()):
         rel = p.relative_to(ckpt_dir).as_posix()
-        if rel == MANIFEST_NAME:
-            continue
-        files[rel] = sha256_file(p)
+        if rel != MANIFEST_NAME:
+            files[rel] = sha256_file(p)
     return {"files": files}
 
 
-class ManifestError(RuntimeError):
-    """Raised when a checkpoint's manifest does not match what is on disk."""
-
-
 def verify_manifest(ckpt_dir: str | Path) -> None:
-    """Recomputes every SHA256 and compares. Raises before anything is loaded."""
     ckpt_dir = Path(ckpt_dir)
     manifest_path = ckpt_dir / MANIFEST_NAME
     if not manifest_path.exists():
@@ -185,20 +142,6 @@ def verify_manifest(ckpt_dir: str | Path) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# §3.7 checkpoints
-# ---------------------------------------------------------------------------
-
-LATEST_NAME = "latest"
-CKPT_DIRNAME = "ckpt"
-MANIFEST_NAME = "manifest.json"
-STATE_NAME = "state.json"
-ADAPTER_DIRNAME = "adapter"
-REPLAY_NAME = "replay.jsonl"
-KEEP_LAST = 2
-KEEP_EVERY = 10
-
-
 def step_dirname(step: int) -> str:
     return f"step_{step:05d}"
 
@@ -212,14 +155,11 @@ def checkpoint_dir(run_dir: str | Path, step: int) -> Path:
 
 
 def read_latest(run_dir: str | Path) -> int | None:
-    """The step recorded in `runs/<id>/latest`, or None if there is none."""
     path = Path(run_dir) / LATEST_NAME
     if not path.exists():
         return None
     text = path.read_text(encoding="utf-8").strip()
-    if not text:
-        return None
-    return int(text)
+    return int(text) if text else None
 
 
 def write_latest(run_dir: str | Path, step: int) -> None:
@@ -242,34 +182,27 @@ def existing_steps(run_dir: str | Path) -> list[int]:
 
 def prune_checkpoints(run_dir: str | Path, keep_last: int = KEEP_LAST,
                       keep_every: int = KEEP_EVERY) -> list[int]:
-    """Keeps the last `keep_last` checkpoints and every `keep_every`-th step.
-
-    Returns the steps that were deleted.
-    """
     steps = existing_steps(run_dir)
     keep = set(steps[-keep_last:]) if keep_last > 0 else set()
     if keep_every > 0:
         keep |= {s for s in steps if s % keep_every == 0}
     deleted = []
     for s in steps:
-        if s in keep:
-            continue
-        shutil.rmtree(checkpoint_dir(run_dir, s), ignore_errors=True)
-        deleted.append(s)
+        if s not in keep:
+            shutil.rmtree(checkpoint_dir(run_dir, s), ignore_errors=True)
+            deleted.append(s)
     return deleted
 
 
 def capture_rng_state() -> dict:
-    """Python + numpy + torch RNG state, for an exactly-resumable run."""
     import random
-
     import torch
 
     state = {"python": random.getstate(), "torch": torch.get_rng_state()}
     try:
         import numpy as np
         state["numpy"] = np.random.get_state()
-    except Exception:  # noqa: BLE001 — numpy state is a nicety, never fatal
+    except Exception:
         pass
     if torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state_all()
@@ -278,7 +211,6 @@ def capture_rng_state() -> dict:
 
 def restore_rng_state(state: dict) -> None:
     import random
-
     import torch
 
     if "python" in state:
@@ -289,24 +221,25 @@ def restore_rng_state(state: dict) -> None:
         try:
             import numpy as np
             np.random.set_state(state["numpy"])
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     if "torch_cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(state["torch_cuda"])
 
 
+def _replay_rows(replay) -> list[dict]:
+    if replay is None:
+        return []
+    if hasattr(replay, "serialize"):
+        return list(replay.serialize())
+    return [
+        dataclasses.asdict(item) if dataclasses.is_dataclass(item) and not isinstance(item, type) else dict(item)
+        for item in replay
+    ]
+
+
 def save_checkpoint(run_dir: str | Path, model, optimizer, scaler,
                     rng_state: dict | None, replay, state: dict) -> Path:
-    """Writes one checkpoint under `run_dir/ckpt/step_XXXXX/` and updates `latest`.
-
-    `state` must carry at least `step`; the remaining plan §3.7 keys
-    (session_id, gpu_name, git_sha, config_hash, index_sha, judge_name) are
-    written through as given so the caller decides how to compute them.
-
-    Order matters: everything is written, then the manifest, then `latest`
-    (atomically). A run killed mid-save leaves a checkpoint that `latest`
-    never points at, which is the safe failure.
-    """
     import torch
 
     if "step" not in state:
@@ -315,95 +248,63 @@ def save_checkpoint(run_dir: str | Path, model, optimizer, scaler,
 
     run_dir = Path(run_dir)
     ckpt_dir = checkpoint_dir(run_dir, step)
+    tmp_dir = ckpt_dir.with_name(".tmp_" + ckpt_dir.name)
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    if model is not None:
+        model.save_pretrained(str(tmp_dir / ADAPTER_DIRNAME))
+    if optimizer is not None:
+        torch.save(optimizer.state_dict(), tmp_dir / "optimizer.pt")
+    if scaler is not None:
+        torch.save(scaler.state_dict(), tmp_dir / "scaler.pt")
+    if rng_state is not None:
+        torch.save(rng_state, tmp_dir / "rng.pt")
+
+    with open(tmp_dir / REPLAY_NAME, "w", encoding="utf-8") as f:
+        for row in _replay_rows(replay):
+            f.write(json.dumps(row) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    _write_json_synced(tmp_dir / STATE_NAME, state, indent=2, sort_keys=True, default=str)
+    _write_json_synced(tmp_dir / MANIFEST_NAME, build_manifest(tmp_dir), indent=2, sort_keys=True)
+
     if ckpt_dir.exists():
         shutil.rmtree(ckpt_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    # adapter (PEFT) — duck-typed on save_pretrained
-    if model is not None:
-        model.save_pretrained(str(ckpt_dir / ADAPTER_DIRNAME))
-
-    if optimizer is not None:
-        torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
-    if scaler is not None:
-        torch.save(scaler.state_dict(), ckpt_dir / "scaler.pt")
-    if rng_state is not None:
-        torch.save(rng_state, ckpt_dir / "rng.pt")
-
-    rows = _replay_rows(replay)
-    with open(ckpt_dir / REPLAY_NAME, "w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row) + "\n")
-
-    with open(ckpt_dir / STATE_NAME, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, sort_keys=True, default=str)
-
-    with open(ckpt_dir / MANIFEST_NAME, "w", encoding="utf-8") as f:
-        json.dump(build_manifest(ckpt_dir), f, indent=2, sort_keys=True)
-
+    os.replace(tmp_dir, ckpt_dir)
     write_latest(run_dir, step)
     prune_checkpoints(run_dir)
     return ckpt_dir
 
 
-def _replay_rows(replay) -> list[dict]:
-    """Accepts a ReplayBuffer, a list of dicts, a list of dataclasses, or None."""
-    if replay is None:
-        return []
-    if hasattr(replay, "serialize"):
-        return list(replay.serialize())
-    rows = []
-    for item in replay:
-        if dataclasses.is_dataclass(item) and not isinstance(item, type):
-            rows.append(dataclasses.asdict(item))
-        else:
-            rows.append(dict(item))
-    return rows
-
-
 def resolve_checkpoint_dir(path: str | Path) -> Path:
-    """Accepts either a checkpoint dir or a run dir (resolved via `latest`)."""
     path = Path(path)
     if (path / MANIFEST_NAME).exists():
         return path
     step = read_latest(path)
     if step is None:
-        raise FileNotFoundError(
-            f"{path} is neither a checkpoint dir (no {MANIFEST_NAME}) nor a run "
-            f"dir with a `{LATEST_NAME}` file"
-        )
+        raise FileNotFoundError(f"{path} has neither {MANIFEST_NAME} nor `{LATEST_NAME}`")
     return checkpoint_dir(path, step)
 
 
 def load_checkpoint(path: str | Path, map_location: str = "cpu") -> dict:
-    """Verifies the manifest, THEN loads.
-
-    Returns {"dir", "step", "state", "replay", "adapter_dir", "optimizer",
-    "scaler", "rng_state"}; the caller applies them (load_state_dict /
-    PeftModel.from_pretrained) because runtime.py must not know about peft.
-    """
     import torch
 
     ckpt_dir = resolve_checkpoint_dir(path)
-    verify_manifest(ckpt_dir)  # before touching anything else
-
+    verify_manifest(ckpt_dir)
     with open(ckpt_dir / STATE_NAME, "r", encoding="utf-8") as f:
         state = json.load(f)
 
-    replay: list[dict] = []
     replay_path = ckpt_dir / REPLAY_NAME
-    if replay_path.exists():
-        with open(replay_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    replay.append(json.loads(line))
+    replay = (
+        [json.loads(line) for line in replay_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if replay_path.exists() else []
+    )
 
-    def _maybe_load(name):
+    def maybe_load(name: str):
         p = ckpt_dir / name
-        if not p.exists():
-            return None
-        return torch.load(p, map_location=map_location, weights_only=False)
+        return torch.load(p, map_location=map_location, weights_only=False) if p.exists() else None
 
     adapter_dir = ckpt_dir / ADAPTER_DIRNAME
     return {
@@ -412,24 +313,19 @@ def load_checkpoint(path: str | Path, map_location: str = "cpu") -> dict:
         "state": state,
         "replay": replay,
         "adapter_dir": adapter_dir if adapter_dir.exists() else None,
-        "optimizer": _maybe_load("optimizer.pt"),
-        "scaler": _maybe_load("scaler.pt"),
-        "rng_state": _maybe_load("rng.pt"),
+        "optimizer": maybe_load("optimizer.pt"),
+        "scaler": maybe_load("scaler.pt"),
+        "rng_state": maybe_load("rng.pt"),
     }
 
 
-# ---------------------------------------------------------------------------
-# provenance helpers used to fill state.json
-# ---------------------------------------------------------------------------
-
 def git_sha(repo_dir: str | Path | None = None) -> str:
-    import subprocess
-    repo_dir = Path(repo_dir) if repo_dir else Path(__file__).resolve().parent.parent
+    root = Path(repo_dir) if repo_dir else Path(__file__).resolve().parent.parent
     try:
-        out = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        out = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
                              capture_output=True, text=True, timeout=10)
         return out.stdout.strip() or "unknown"
-    except Exception:  # noqa: BLE001 — provenance must never break a run
+    except Exception:
         return "unknown"
 
 
@@ -439,11 +335,15 @@ def config_hash(cfg) -> str:
 
 
 def index_sha(index_dir: str | Path) -> str:
-    """SHA256 of corpus.faiss, truncated — pins which corpus a run used."""
-    path = Path(index_dir) / "corpus.faiss"
-    if not path.exists():
+    root = Path(index_dir)
+    faiss_path = root / "corpus.faiss"
+    if not faiss_path.exists():
         return "unknown"
-    return sha256_file(path)[:16]
+    h = hashlib.sha256(sha256_file(faiss_path).encode("utf-8"))
+    docs_path = root / "docs.jsonl"
+    if docs_path.exists():
+        h.update(sha256_file(docs_path).encode("utf-8"))
+    return h.hexdigest()[:16]
 
 
 def gpu_name() -> str:
@@ -451,6 +351,6 @@ def gpu_name() -> str:
         import torch
         if torch.cuda.is_available():
             return torch.cuda.get_device_name(0)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return "cpu"

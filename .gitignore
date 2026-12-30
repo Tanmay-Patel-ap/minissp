@@ -10,3 +10,5 @@ data/test.jsonl
 data/corpus_scoped.jsonl
 index/
 runs/
+benchmark_guide.md
+

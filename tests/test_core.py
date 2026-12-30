@@ -45,24 +45,38 @@ def test_t4_defaults():
     assert cfg.policy_name == "Qwen/Qwen2.5-1.5B-Instruct"
     assert cfg.judge_name == "Qwen/Qwen2.5-3B-Instruct"
     assert cfg.embed_name == "intfloat/e5-base-v2"
+    assert cfg.judge_device == ""
+    assert cfg.judge_backend == "hf"
+    assert cfg.ollama_url == "http://localhost:11434"
+    assert cfg.ollama_model == "qwen2.5:3b-instruct"
     assert cfg.rag_solver == "judge"
-    assert cfg.proposer_reward == "1-acc"
+    assert cfg.proposer_reward == "intermediate_difficulty"
+    assert cfg.proposer_prompt_version == "v2"
+    assert cfg.proposer_loss_weight == 1.0
     assert cfg.batch_answers == 8
     assert cfg.n_solver == 4
+    assert cfg.rollout_batch_size == 8
     assert cfg.max_turns_proposer == 3
     assert cfg.max_turns_solver == 3
     assert cfg.topk == 3
-    assert cfg.noise_docs == 4
-    assert cfg.max_prompt_tokens == 1536
-    assert cfg.max_new_tokens_per_turn == 256
-    assert cfg.max_total_tokens == 2048
+    assert cfg.max_doc_words == 150
+    assert cfg.max_rag_docs == 5
+    assert cfg.noise_docs == 2
+    assert cfg.enforce_exact_turns is False
+    assert cfg.require_answer_in_docs is True
+    assert cfg.allow_partial_answer_leak is False
+    assert cfg.filter_parametric_leaks is False
+    assert cfg.double_check_rag is False
+    assert cfg.max_empty_attempts == 30
+    assert cfg.max_new_tokens_per_turn == 384
+    assert cfg.max_total_tokens == 3072
     assert cfg.lora_r == 16
     assert cfg.lora_alpha == 32
     assert cfg.lr == 2e-5
     assert cfg.kl_beta == 0.01
     assert cfg.replay_reset_every == 10
     assert cfg.eval_every == 10
-    assert cfg.drive_root == "/content/drive/MyDrive/minissp"
+    assert cfg.drive_root == "."
 
 
 def test_rag_solver_accepts_policy_alternative():
@@ -96,9 +110,14 @@ def test_config_field_names_match_plan():
     # rather than surfacing later as a confusing CLI or training bug.
     expected = {
         "run_id", "seed", "policy_name", "judge_name", "embed_name",
-        "judge_device", "rag_solver", "proposer_reward", "batch_answers", "n_solver",
-        "max_turns_proposer", "max_turns_solver", "topk", "noise_docs",
-        "max_prompt_tokens", "max_new_tokens_per_turn", "max_total_tokens",
+        "judge_device", "judge_backend", "ollama_url", "ollama_model",
+        "rag_solver", "proposer_reward", "proposer_prompt_version",
+        "proposer_loss_weight", "batch_answers", "n_solver", "rollout_batch_size",
+        "max_turns_proposer", "max_turns_solver", "topk", "max_doc_words",
+        "max_rag_docs", "noise_docs", "enforce_exact_turns",
+        "require_answer_in_docs", "allow_partial_answer_leak",
+        "filter_parametric_leaks", "double_check_rag", "max_empty_attempts",
+        "max_new_tokens_per_turn", "max_total_tokens",
         "lora_r", "lora_alpha", "lr", "kl_beta", "replay_reset_every",
         "eval_every", "drive_root",
     }

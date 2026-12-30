@@ -244,8 +244,10 @@ def test_rag_solve_single_and_batched():
     assert judge.max_new_tokens_seen == 256
     assert '(Title: "Hamlet")' in judge.prompts_seen[0]
 
-    judge = StubJudge(["<answer>a</answer>", "no answer tag"])
-    assert judge.rag_solve(["q1", "q2"], [docs, docs]) == ["a", ""]
+    # rag_solve enables allow_plain=True so short untagged answers from small
+    # instruct models (e.g. Qwen2.5-3B-Instruct) aren't silently discarded as "".
+    judge = StubJudge(["<answer>a</answer>", "Marie Curie", "<search>bad</search>"])
+    assert judge.rag_solve(["q1", "q2", "q3"], [docs, docs, docs]) == ["a", "Marie Curie", ""]
 
 
 def test_rag_solve_rejects_mismatched_batch_sizes():

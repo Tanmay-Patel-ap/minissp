@@ -1,33 +1,7 @@
-"""
-minissp/prompts.py
-
-Phase 2 of plan.md: the four prompt templates used by the self-play loop —
-PROPOSER, SOLVER, RAG_SOLVER and JUDGE.
-
-The paper (App. D) is not reproduced here verbatim; these templates are
-written to the tag protocol described in plan.md §2.4 and §1:
-
-    <think>...</think>            free-form reasoning (any number of turns)
-    <search>...</search>          a retrieval query; the environment answers
-    <information>...</information>  retrieved passages, inserted by us
-    <answer>...</answer>          terminal tag for solver / rag_solver
-    <question>...</question>      terminal tag for proposer
-
-Exactly one terminal tag ends a trajectory. `TAGS` lives here rather than in
-rollout.py (where plan §2.4 sketches it) so the parser and the prompts can
-never drift apart — rollout.py imports it from this module.
-
-Pure strings only: importing this module must have zero side effects.
-"""
-
 from __future__ import annotations
 
-# Every tag the protocol recognises. rollout.parse() treats any other
-# angle-bracketed token as literal text (and therefore as a format violation
-# if it falls outside a tag body).
 TAGS = ("think", "search", "information", "answer", "question")
 
-# The two tags that may terminate a trajectory, by role.
 TERMINAL_TAG_BY_ROLE = {
     "solver": "answer",
     "rag_solver": "answer",
@@ -44,22 +18,28 @@ not ever write <information> yourself.
 - Write nothing outside of tags.\
 """
 
+_PROPOSER_WORKED_EXAMPLE = """\
+Example (fictional demo — NEVER copy these names or facts; target answer: "Maren Solberg", required searches: 2):
+<think>I need a 2-hop question whose ONLY answer is "Maren Solberg", without naming her or copying a sentence. First I will search about Maren Solberg to find a connected bridge entity.</think>
+<search>Maren Solberg collaborator observatory</search>
+<information>
+(Title: "Maren Solberg") Maren Solberg was a botanist who catalogued alpine moss specimens with Henrik Lindholm at Brevik Observatory and published the first Nordic lichen atlas.
+</information>
+<think>Bridge entity: Henrik Lindholm. Now I will search for a verifiable fact about Henrik Lindholm that does not mention Maren Solberg.</think>
+<search>Henrik Lindholm director Oslo academy</search>
+<information>
+(Title: "Henrik Lindholm") Henrik Lindholm served as director of the Oslo Coastal Science Academy from 1954 to 1968.
+</information>
+<think>Check before writing:
+- Grounded & role-accurate: the retrieved docs say Maren Solberg (not Henrik Lindholm) published the Nordic lichen atlas.
+- Unambiguous: only one botanist published the first Nordic lichen atlas with the 1954-1968 director of the Oslo Coastal Science Academy.
+- No leak: neither "Maren" nor "Solberg" appears.
+- Self-contained: no mention of passages, search results, or dangling pronouns; ends with "?".</think>
+<question>Who published the first Nordic lichen atlas alongside the scientist who directed the Oslo Coastal Science Academy from 1954 to 1968?</question>
+"""
+
 
 def proposer_prompt(answer: str, n: int, examples: str) -> str:
-    """
-    Prompt for the proposer role.
-
-    Args:
-        answer:   the ground-truth answer the generated question must have.
-        n:        the required number of <search> turns (dataset `search_turns`).
-        examples: the verbatim `sys_question_example` block from the training
-                  row — three unrelated example questions, used purely as
-                  style exemplars.
-
-    The proposer explores the corpus with exactly `n` searches, then emits a
-    single <question>...</question> whose answer is `answer`, without naming
-    the answer in the question.
-    """
     turn_word = "search" if n == 1 else "searches"
     return f"""\
 You are a question designer. You are given an answer, and your job is to write \
@@ -93,11 +73,60 @@ Begin now with <think>.\
 """
 
 
+def proposer_prompt_v2(answer: str, n: int, examples: str = "") -> str:
+    turn_word = "search" if n == 1 else "searches"
+    hop_hint = (
+        "Find one specific, verifiable fact that uniquely identifies the answer."
+        if n == 1 else
+        f"Chain {n} connected facts: first search the target answer to discover a bridge "
+        f"entity, then search the bridge entity to describe it indirectly without naming "
+        f"the bridge or the answer."
+    )
+    example_block = (
+        "\nAdditional style examples (copy only their phrasing style, never their entities):\n"
+        f"{examples.strip()}\n"
+        if examples and examples.strip() else ""
+    )
+    return f"""\
+You are a multi-hop question designer. Given a target answer, search the corpus and write \
+ONE self-contained question whose ONLY correct answer is that target answer.
+
+Target answer: {answer}
+Required searches: {n} {turn_word}
+
+{_PROTOCOL_BLOCK}
+- When you are done searching, write your final question inside <question> and \
+</question>. That is the last thing you write.
+
+Quality rules:
+1. Perform exactly {n} distinct, non-empty <search>...</search> calls before writing <question>.
+2. {hop_hint}
+3. Unambiguous: anchor the entity type, era/year, or place so ONLY "{answer}" fits. \
+Never start with vague pronouns ("he", "she", "it", "they") or ask broad questions \
+("Which famous movie...", "What city near a river...").
+4. Do NOT reveal the answer (or any distinctive word/surname from it) in the question, \
+in any casing or spelling.
+5. Self-contained: never mention "the passage", "the text", "above", "search results", \
+"the document", or "the article".
+6. Write 12 to 45 words and end with a single "?".
+7. Inside your final <think>, confirm: (a) the exact answer appears in retrieved docs, \
+(b) your question asks for "{answer}" itself and NOT a collaborator/student/spouse/bridge entity, \
+(c) no other entity fits your question, (d) the answer is not leaked.
+
+{_PROPOSER_WORKED_EXAMPLE}{example_block}
+Begin now with <think> for target answer "{answer}".\
+"""
+
+
+def get_proposer_prompt(answer: str, n: int, examples: str, version: str = "v2") -> str:
+    if version == "v1":
+        return proposer_prompt(answer, n, examples)
+    if version == "v2":
+        return proposer_prompt_v2(answer, n, examples)
+    raise ValueError(f"unknown proposer_prompt_version {version!r}; expected 'v1' or 'v2'")
+
+
 def solver_prompt(question: str) -> str:
-    """
-    Prompt for the solver role: multi-turn think/search/information cycling
-    that ends in a single <answer>...</answer>.
-    """
     return f"""\
 You are a research assistant answering a question with the help of a search \
 tool.
@@ -118,11 +147,22 @@ Begin now with <think>.\
 """
 
 
-def rag_solver_prompt(question: str, information: str) -> str:
-    """
-    Prompt for the RAG verifier: one shot, no searching, answer strictly from
-    the documents supplied (already rendered by `retrieval.format_information`).
-    """
+def solver_no_search_prompt(question: str) -> str:
+    return f"""\
+Answer the following question from memory without searching.
+Question: {question}
+Write only <answer>your short answer</answer> and nothing else. If unsure, write <answer>unknown</answer>.\
+"""
+
+
+def wrapup_nudge(role: str) -> str:
+    if role == "proposer":
+        return "\n<think>Search budget reached. Write my final unambiguous <question> now.</think>\n<question>"
+    return "\n<think>Search budget reached. Write my final short <answer> now.</think>\n<answer>"
+
+
+def rag_solver_prompt(question: str, information: str, preseed_tag: bool = False) -> str:
+    suffix = "\n\n<answer>" if preseed_tag else ""
     return f"""\
 You are a research assistant. Answer the question using ONLY the documents \
 below. You have no search tool and you may not use outside knowledge.
@@ -134,24 +174,15 @@ Question: {question}
 
 Rules:
 - Answer in a single turn. Do not write <search> or <think>.
-- Write only <answer>your answer</answer> and nothing else.
+- Write only <answer>your answer</answer> and nothing else (example format: <answer>Paris</answer>).
 - Keep the answer short: just the answer itself (an entity, a date, a number or \
 a short phrase).
-- If the documents do not contain the answer, write <answer>unknown</answer>.
-
-<answer>\
+- Only write <answer>unknown</answer> if the documents truly do not contain enough \
+evidence to determine the answer.{suffix}\
 """
 
 
 def judge_prompt(question: str, targets: list[str], prediction: str) -> str:
-    """
-    Prompt for the equivalence judge.
-
-    `judge.Judge.is_correct` parses the FIRST whitespace-delimited token of the
-    completion and requires it to be exactly "Correct" or "Wrong", so the
-    instruction is stated twice and the completion is pre-seeded with a label
-    line to make any other first token very unlikely.
-    """
     gold = "\n".join(f"- {t}" for t in targets)
     return f"""\
 You are grading a short answer. Decide whether the predicted answer means the \
@@ -174,7 +205,5 @@ same thing is Correct.
 - A prediction naming a different entity, date or number is Wrong.
 
 Answer with exactly one word: Correct or Wrong. Write nothing else — no \
-punctuation, no explanation.
-
-Verdict:\
+punctuation, no explanation.\
 """

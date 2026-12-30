@@ -1,48 +1,28 @@
-"""
-minissp/retrieval.py
-
-Phase 2 of plan.md (§2.2): in-process dense retrieval over the scoped wiki-18
-corpus built by `minissp.data build-index`.
-
-    retriever = Retriever(index_dir, embed_name)
-    retriever.load()                       # e5 + faiss.read_index + docs.jsonl
-    docs = retriever.search(["who wrote hamlet"], topk=3)
-    block = format_information(docs[0])
-
-Lazy loading is not optional: `import minissp.retrieval` must not touch disk,
-the network, faiss or sentence-transformers. Everything heavy happens inside
-`.load()`, mirroring data.py's discipline.
-
-e5 requires asymmetric prefixing: passages were embedded by
-`data.build_index` as "passage: {title}\\n{text}", so queries must be encoded
-as "query: {text}" or retrieval quality collapses.
-"""
-
 from __future__ import annotations
 
 import json
+import random
+from collections import OrderedDict
 from pathlib import Path
 
-QUERY_PREFIX = "query: "
+from minissp.prompts import TAGS
 
+QUERY_PREFIX = "query: "
 INDEX_FILENAME = "corpus.faiss"
 DOCS_FILENAME = "docs.jsonl"
 
 
 class Retriever:
-    """Dense retriever over a FAISS IndexFlatIP of e5-embedded passages."""
-
     def __init__(self, index_dir: str | Path, embed_name: str = "intfloat/e5-base-v2",
-                 device: str = "cpu") -> None:
-        # Nothing is loaded here on purpose (plan §2.2).
+                 device: str = "cpu", cache_size: int = 4096) -> None:
         self.index_dir = Path(index_dir)
         self.embed_name = embed_name
         self.device = device
+        self.cache_size = max(0, int(cache_size))
         self.model = None
         self.index = None
         self.docs: list[dict] = []
-
-    # -- loading ----------------------------------------------------------
+        self._cache: OrderedDict[tuple[str, int], list[dict]] = OrderedDict()
 
     @property
     def index_path(self) -> Path:
@@ -55,8 +35,7 @@ class Retriever:
     def is_loaded(self) -> bool:
         return self.model is not None and self.index is not None
 
-    def load(self) -> "Retriever":
-        """Loads the e5 encoder, the FAISS index and docs.jsonl. Idempotent."""
+    def load(self) -> Retriever:
         if self.is_loaded():
             return self
 
@@ -69,80 +48,99 @@ class Retriever:
                 f"Build it with `python -m minissp.data build-index --out {self.index_dir}`."
             )
         if not self.docs_path.exists():
-            raise FileNotFoundError(
-                f"docs.jsonl not found at {self.docs_path}. "
-                f"It is written alongside the index by `minissp.data build-index`."
-            )
+            raise FileNotFoundError(f"docs.jsonl not found at {self.docs_path}.")
 
         self.model = SentenceTransformer(self.embed_name, device=self.device)
         self.index = faiss.read_index(str(self.index_path))
-
-        docs: list[dict] = []
         with open(self.docs_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    docs.append(json.loads(line))
-        self.docs = docs
+            self.docs = [json.loads(line) for line in f if line.strip()]
 
         if self.index.ntotal != len(self.docs):
             raise ValueError(
-                f"index/docs mismatch: {self.index_path} holds {self.index.ntotal} "
-                f"vectors but {self.docs_path} has {len(self.docs)} lines. "
-                f"They must be written by the same build-index run."
+                f"index/docs mismatch: {self.index.ntotal} vectors vs {len(self.docs)} docs"
             )
         return self
 
-    # -- search -----------------------------------------------------------
-
     def search(self, queries: list[str], topk: int = 3) -> list[list[dict]]:
-        """
-        Batched search. Returns one list of `topk` docs per query, each doc a
-        {"id", "title", "text", "score"} dict, best first.
-        """
         if not self.is_loaded():
-            raise RuntimeError(
-                "Retriever.load() must be called before Retriever.search(); "
-                "the encoder and FAISS index are loaded lazily on purpose."
-            )
+            raise RuntimeError("Retriever.load() must be called before Retriever.search()")
         if not queries:
             return []
 
-        prefixed = [QUERY_PREFIX + (q or "").strip() for q in queries]
-        embeddings = self.model.encode(
-            prefixed,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
         k = min(topk, len(self.docs))
-        scores, indices = self.index.search(embeddings, k)
+        results: list[list[dict] | None] = [None] * len(queries)
+        miss_keys: list[tuple[str, int]] = []
+        miss_texts: list[str] = []
+        waiters: dict[tuple[str, int], list[int]] = {}
 
-        results: list[list[dict]] = []
-        for row_scores, row_indices in zip(scores, indices):
-            hits: list[dict] = []
-            for score, idx in zip(row_scores, row_indices):
-                if idx < 0:  # faiss pads with -1 when fewer than k are found
-                    continue
-                doc = self.docs[int(idx)]
-                hits.append({
-                    "id": doc.get("id"),
-                    "title": doc.get("title", ""),
-                    "text": doc.get("text", ""),
-                    "score": float(score),
-                })
-            results.append(hits)
-        return results
+        for i, q in enumerate(queries):
+            norm_q = (q or "").strip()
+            key = (norm_q, k)
+            if self.cache_size > 0 and key in self._cache:
+                self._cache.move_to_end(key)
+                results[i] = [dict(d) for d in self._cache[key]]
+                continue
+            if key not in waiters:
+                waiters[key] = []
+                miss_keys.append(key)
+                miss_texts.append(QUERY_PREFIX + norm_q)
+            waiters[key].append(i)
+
+        if miss_texts:
+            embeddings = self.model.encode(
+                miss_texts,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
+            scores, indices = self.index.search(embeddings, k)
+            for key, row_scores, row_indices in zip(miss_keys, scores, indices):
+                hits = [
+                    {
+                        "id": self.docs[int(idx)].get("id"),
+                        "title": self.docs[int(idx)].get("title", ""),
+                        "text": self.docs[int(idx)].get("text", ""),
+                        "score": float(score),
+                    }
+                    for score, idx in zip(row_scores, row_indices)
+                    if idx >= 0
+                ]
+                if self.cache_size > 0:
+                    self._cache[key] = hits
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > self.cache_size:
+                        self._cache.popitem(last=False)
+                for pos in waiters[key]:
+                    results[pos] = [dict(d) for d in hits]
+
+        return [r if r is not None else [] for r in results]
+
+    def sample_pool(self, n: int = 500, seed: int = 0) -> list[dict]:
+        if not self.docs:
+            return []
+        rng = random.Random(seed)
+        return [dict(d) for d in rng.sample(self.docs, min(n, len(self.docs)))]
 
 
-def format_information(docs: list[dict]) -> str:
-    """
-    Renders retrieved docs for an <information> block, paper Tables 7-12 style:
+def _sanitize_protocol_tags(text: str) -> str:
+    for tag in TAGS:
+        if tag in text:
+            text = text.replace(f"<{tag}>", f"[{tag}]").replace(f"</{tag}>", f"[/{tag}]")
+    return text
 
-        (Title: "Hamlet") Hamlet is a tragedy written by ...
 
-    one doc per line.
-    """
-    return "\n".join(
-        f'(Title: "{d.get("title", "")}") {d.get("text", "")}' for d in docs
-    )
+def format_information(docs: list[dict], max_words: int | None = None,
+                       sanitize_tags: bool = True) -> str:
+    lines: list[str] = []
+    for d in docs:
+        title = d.get("title", "")
+        text = d.get("text", "")
+        if max_words is not None and max_words > 0:
+            words = text.split()
+            if len(words) > max_words:
+                text = " ".join(words[:max_words]) + " ..."
+        if sanitize_tags:
+            title = _sanitize_protocol_tags(title)
+            text = _sanitize_protocol_tags(text)
+        lines.append(f'(Title: "{title}") {text}')
+    return "\n".join(lines)
