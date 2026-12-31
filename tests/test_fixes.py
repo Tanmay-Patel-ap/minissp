@@ -240,10 +240,19 @@ def test_shaped_proposer_reward_ladder():
     r_hard = proposer_reward("shaped", 0.0, status="verified")
     r_mid = proposer_reward("shaped", 0.5, status="verified")
     assert r_fmt == 0.0
+    assert proposer_reward("shaped", 0.0, status="answer_in_question") == 0.0
+    assert proposer_reward("shaped", 0.0, status="partial_answer_leak") == 0.0
+    assert proposer_reward("shaped", 0.0, status="missing_qmark") == 0.0
+    assert proposer_reward("shaped", 0.0, status="yes_no_question") == 0.0
     assert r_fmt < r_rule < r_rag < r_easy <= r_hard < r_mid == 1.0
     assert r_leak == r_easy
     assert proposer_reward("1-acc", 0.0, status="rag_fail") == 0.0
     assert proposer_reward("intermediate_difficulty", 0.5, status="format_invalid") == 0.0
+    from minissp.train import _is_clean_target
+    assert _is_clean_target("Herbert Stothart") is True
+    assert _is_clean_target("Jessica Simpson's") is False
+    assert _is_clean_target("yes") is False
+    assert _is_clean_target("a") is False
 
 
 # ---------------------------------------------------------------------------

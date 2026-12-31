@@ -35,7 +35,18 @@ DUMMY_QUESTION = "What is the capital city of France?"
 DUMMY_ANSWER = "Paris"
 MICRO_BATCH = 1
 GRAD_CLIP = 1.0
-_FORMAT_FAIL_REASONS = frozenset({"format_invalid", "no_question", "no_search", "empty_search"})
+_ZERO_REWARD_REASONS = frozenset({
+    "format_invalid", "no_question", "no_search", "empty_search",
+    "answer_in_question", "partial_answer_leak", "missing_qmark", "yes_no_question",
+})
+_BAD_TARGETS = frozenset({"yes", "no", "true", "false"})
+
+
+def _is_clean_target(answer: str) -> bool:
+    s = (answer or "").strip()
+    if len(s) < 2 or s.lower() in _BAD_TARGETS:
+        return False
+    return not (s.endswith("'s") or s.endswith("\u2019s"))
 
 
 def traj_answer(traj: Traj) -> str:
@@ -97,17 +108,17 @@ def proposer_reward(
     if kind == "intermediate_difficulty":
         return 0.0 if status != "verified" else 1.0 - abs(2.0 * solver_acc - 1.0)
     if kind == "shaped":
-        if status in _FORMAT_FAIL_REASONS:
+        if status in _ZERO_REWARD_REASONS:
             return 0.0
         if status == "rag_fail":
-            return 0.15
+            return 0.25
         if status != "verified":
             return 0.05
         if parametric_solved or solver_acc >= 1.0:
-            return 0.35
+            return 0.45
         if solver_acc <= 0.0:
-            return 0.40
-        return 0.55 + 0.45 * (1.0 - abs(2.0 * solver_acc - 1.0))
+            return 0.50
+        return 0.60 + 0.40 * (1.0 - abs(2.0 * solver_acc - 1.0))
     raise ValueError(f"unknown proposer_reward {kind!r}")
 
 
@@ -220,21 +231,39 @@ class ReplayBuffer:
 
 def build_policy(cfg: Config, device: str = "cuda", adapter_dir: str | Path | None = None,
                  wrap_lora: bool = True):
-    from peft import LoraConfig, PeftModel, get_peft_model
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(cfg.policy_name, padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    base = AutoModelForCausalLM.from_pretrained(
-        cfg.policy_name,
-        torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-        device_map=device,
-    )
+    if cfg.policy_4bit and device == "cuda":
+        from transformers import BitsAndBytesConfig
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+        base = AutoModelForCausalLM.from_pretrained(
+            cfg.policy_name,
+            quantization_config=quant_config,
+            device_map=device,
+        )
+    else:
+        base = AutoModelForCausalLM.from_pretrained(
+            cfg.policy_name,
+            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+            device_map=device,
+        )
     if not wrap_lora and adapter_dir is None:
+        base.eval()
         return base, tok
-    base.gradient_checkpointing_enable()
-    base.enable_input_require_grads()
+    if cfg.policy_4bit and device == "cuda":
+        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
+    else:
+        base.gradient_checkpointing_enable()
+        base.enable_input_require_grads()
     if adapter_dir is not None:
         model = PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=True)
     else:
@@ -399,6 +428,7 @@ class Trainer:
         self._distractor_pool: list[dict] = (
             retriever.sample_pool(500, seed=cfg.seed) if hasattr(retriever, "sample_pool") else []
         )
+        self._clean_answers: list[dict] = [r for r in answers if _is_clean_target(r.get("answer", ""))] or list(answers)
 
     def _rag_verifier(self):
         return self.model if self.cfg.rag_solver == "policy" else self.judge
@@ -447,7 +477,7 @@ class Trainer:
         rng = random.Random((cfg.seed * 1_000_003 + attempt_idx) & 0xFFFFFFFF)
         stats: dict = {"judge_errors": 0}
 
-        rows = [self.answers[rng.randrange(len(self.answers))] for _ in range(cfg.batch_answers)]
+        rows = [self._clean_answers[rng.randrange(len(self._clean_answers))] for _ in range(cfg.batch_answers)]
 
         t0 = time.time()
         prompts = [get_proposer_prompt(r["answer"], r["n"], r["examples"], version=cfg.proposer_prompt_version) for r in rows]

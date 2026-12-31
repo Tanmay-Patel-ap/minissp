@@ -109,7 +109,7 @@ def test_config_field_names_match_plan():
     # Fixes the field set so a silent rename/drop fails loudly here
     # rather than surfacing later as a confusing CLI or training bug.
     expected = {
-        "run_id", "seed", "policy_name", "judge_name", "embed_name",
+        "run_id", "seed", "policy_name", "policy_4bit", "judge_name", "embed_name",
         "judge_device", "judge_backend", "ollama_url", "ollama_model",
         "rag_solver", "proposer_reward", "proposer_prompt_version",
         "proposer_loss_weight", "batch_answers", "n_solver", "rollout_batch_size",

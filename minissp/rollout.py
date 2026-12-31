@@ -470,6 +470,8 @@ def _smoke(args: argparse.Namespace) -> None:
 
     cfg = Config(
         run_id=args.run_id,
+        policy_name=args.policy_name,
+        policy_4bit=args.policy_4bit,
         noise_docs=args.noise_docs,
         proposer_prompt_version=args.proposer_prompt_version,
         judge_backend=args.judge_backend,
@@ -481,10 +483,22 @@ def _smoke(args: argparse.Namespace) -> None:
     index_dir = args.index_dir or str(Path(cfg.drive_root) / "index")
 
     tok = AutoTokenizer.from_pretrained(cfg.policy_name, padding_side="left")
-    model = AutoModelForCausalLM.from_pretrained(
-        cfg.policy_name, torch_dtype=torch.float16,
-        device_map="cuda" if torch.cuda.is_available() else "cpu",
-    )
+    if cfg.policy_4bit and torch.cuda.is_available():
+        from transformers import BitsAndBytesConfig
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            cfg.policy_name, quantization_config=quant_config, device_map="cuda",
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            cfg.policy_name, torch_dtype=torch.float16,
+            device_map="cuda" if torch.cuda.is_available() else "cpu",
+        )
     model.eval()
     _print_vram("policy")
 
@@ -569,6 +583,8 @@ def main() -> None:
     parser.add_argument("--ollama-model", dest="ollama_model", default="qwen2.5:3b-instruct")
     parser.add_argument("--proposer-prompt-version", dest="proposer_prompt_version", default="v2", choices=["v1", "v2"])
     parser.add_argument("--noise-docs", dest="noise_docs", type=int, default=2)
+    parser.add_argument("--policy-name", dest="policy_name", default="Qwen/Qwen2.5-1.5B-Instruct")
+    parser.add_argument("--policy-4bit", dest="policy_4bit", action=argparse.BooleanOptionalAction, default=False)
     args = parser.parse_args()
     if not args.smoke:
         parser.error("nothing to do; pass --smoke")
