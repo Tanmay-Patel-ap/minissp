@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import re
+
 TAGS = ("think", "search", "information", "answer", "question")
+_YESNO_LINE_RE = re.compile(
+    r"^(?:Question\s+\d+:\s*)?(?:is|are|was|were|did|does|do|can|could|should|would|has|have|had)\b",
+    re.IGNORECASE,
+)
 
 TERMINAL_TAG_BY_ROLE = {
     "solver": "answer",
@@ -15,7 +21,8 @@ You must follow this output protocol exactly:
 results will be returned to you inside <information> and </information>. Do \
 not ever write <information> yourself.
 - Every tag you open must be closed. Tags are never nested inside one another.
-- Write nothing outside of tags.\
+- Write nothing outside of tags.
+- Write plain tags only (for example <search>query</search>, never <search attr=...> or <br/>).\
 """
 
 _PROPOSER_WORKED_EXAMPLE = """\
@@ -73,6 +80,18 @@ Begin now with <think>.\
 """
 
 
+def _clean_style_examples(examples: str) -> str:
+    kept = []
+    for raw in examples.splitlines():
+        line = raw.strip()
+        if not line or _YESNO_LINE_RE.search(line):
+            continue
+        line = re.sub(r"^Question\s+\d+:\s*", "", line)
+        if line:
+            kept.append(f"Question {len(kept) + 1}: {line}")
+    return "\n".join(kept)
+
+
 def proposer_prompt_v2(answer: str, n: int, examples: str = "") -> str:
     turn_word = "search" if n == 1 else "searches"
     hop_hint = (
@@ -82,10 +101,11 @@ def proposer_prompt_v2(answer: str, n: int, examples: str = "") -> str:
         f"entity, then search the bridge entity to describe it indirectly without naming "
         f"the bridge or the answer."
     )
+    cleaned_examples = _clean_style_examples(examples) if examples else ""
     example_block = (
         "\nAdditional style examples (copy only their phrasing style, never their entities):\n"
-        f"{examples.strip()}\n"
-        if examples and examples.strip() else ""
+        f"{cleaned_examples}\n"
+        if cleaned_examples else ""
     )
     return f"""\
 You are a multi-hop question designer. Given a target answer, search the corpus and write \
@@ -157,8 +177,8 @@ Write only <answer>your short answer</answer> and nothing else. If unsure, write
 
 def wrapup_nudge(role: str) -> str:
     if role == "proposer":
-        return "\n<think>Search budget reached. Write my final unambiguous <question> now.</think>\n<question>"
-    return "\n<think>Search budget reached. Write my final short <answer> now.</think>\n<answer>"
+        return "\n<think>Search budget reached. Write my final unambiguous question now.</think>\n<question>"
+    return "\n<think>Search budget reached. Write my final short answer now.</think>\n<answer>"
 
 
 def rag_solver_prompt(question: str, information: str, preseed_tag: bool = False) -> str:

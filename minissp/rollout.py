@@ -28,6 +28,10 @@ _SELF_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _DANGLING_START_RE = re.compile(r"^(?:he|she|it|they|his|her|their|this|that)\b", re.IGNORECASE)
+_YESNO_RE = re.compile(
+    r"^(?:is|are|was|were|did|does|do|can|could|should|would|has|have|had)\b",
+    re.IGNORECASE,
+)
 _STOPWORDS = frozenset({
     "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "by",
     "new", "united", "states", "city", "county", "state", "university", "college",
@@ -125,6 +129,15 @@ def terminal_tag_for_role(role: str) -> str:
         raise ValueError(f"unknown role {role!r}; expected one of {sorted(TERMINAL_TAG_BY_ROLE)}") from None
 
 
+def _has_open_tag(text: str, tag: str) -> bool:
+    return text.count(f"<{tag}>") > text.count(f"</{tag}>")
+
+
+def _wrapup_suffix(text: str, role: str) -> str:
+    close = "</think>" if _has_open_tag(text, "think") else ""
+    return close + wrapup_nudge(role)
+
+
 def _last_tag_body(text: str, tag: str) -> str:
     matches = re.findall(rf"<{tag}>(.*?)</{tag}>", text, flags=re.DOTALL)
     return matches[-1].strip() if matches else ""
@@ -189,15 +202,16 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
                     tail = completions[i].rstrip()
                     if tail.endswith(f"</{terminal}>"):
                         done[i] = True
-                    elif tail.endswith("</search>") and searches_used[i] < max_turns:
+                    elif tail.endswith("</search>") and searches_used[i] < max_turns and (query := _last_tag_body(completions[i], "search")):
                         searches_used[i] += 1
-                        pending.append((i, _last_tag_body(completions[i], "search")))
+                        pending.append((i, query))
+                    elif _has_open_tag(completions[i], terminal):
+                        completions[i] += f"</{terminal}>"
+                        done[i] = True
                     elif not did_wrapup[i]:
                         did_wrapup[i] = True
-                        completions[i] += wrapup_nudge(role)
+                        completions[i] += _wrapup_suffix(completions[i], role)
                     else:
-                        if completions[i].count(f"<{terminal}>") > completions[i].count(f"</{terminal}>"):
-                            completions[i] += f"</{terminal}>"
                         done[i] = True
 
             if pending:
@@ -212,7 +226,7 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
                     if n_tokens >= cfg.max_total_tokens - cfg.max_new_tokens_per_turn:
                         if not did_wrapup[i]:
                             did_wrapup[i] = True
-                            completions[i] += wrapup_nudge(role)
+                            completions[i] += _wrapup_suffix(completions[i], role)
                         else:
                             done[i] = True
     finally:
@@ -223,6 +237,8 @@ def run_trajectories(model, tok, retriever, prompts: list[str], role: str, cfg) 
     trajs: list[Traj] = []
     for i in range(n):
         turns, ok = parse(completions[i], terminal_tag=terminal)
+        if sum(1 for t in turns if t.kind == "information") != len(info_spans[i]):
+            ok = False
         trajs.append(Traj(
             text=completions[i],
             info_spans=info_spans[i],
@@ -276,6 +292,8 @@ def rule_filter(
     na = norm_strict(answer)
     if na and _contains_phrase(na, nq):
         return False, "answer_in_question"
+    if _YESNO_RE.search(question.strip()) and na not in ("yes", "no"):
+        return False, "yes_no_question"
 
     if not allow_partial_answer_leak and na:
         tokens = na.split()

@@ -426,3 +426,107 @@ def test_run_trajectories_forces_eval_during_generate_and_restores_mode():
     assert seen_training == [False]
     assert model.training is True
     assert trajs[0].format_valid is True
+
+
+def test_v5_prompt_and_rollout_fixes():
+    from minissp.prompts import _clean_style_examples
+    from minissp.rollout import run_trajectories
+
+    cleaned = _clean_style_examples(
+        "Question 1: Does X mention Y?\n"
+        "Question 2: Which city hosted the 1996 Olympics?\n"
+        "Question 3: Is Z located in Europe?\n"
+    )
+    assert cleaned == "Question 1: Which city hosted the 1996 Olympics?"
+
+    docs = [{"id": "1", "title": "Charity", "text": "Gina Gershon supported charities."}]
+    txt_yesno = (
+        "<think>a</think><search>gina charities</search>"
+        "<question>Is Gina Long associated with multiple healthcare-related charities?</question>"
+    )
+    turns, ok = parse(txt_yesno, terminal_tag="question")
+    t_yn = Traj(text=txt_yesno, turns=turns, format_valid=ok, docs_seen=docs, turns_used=1)
+    assert rule_filter(t_yn, "Gina Gershon") == (False, "yes_no_question")
+    assert rule_filter(t_yn, "yes") == (True, "ok")
+
+    class DummyBatch(dict):
+        def to(self, dev):
+            return self
+
+    class ScriptedModel:
+        def __init__(self, outs):
+            self.outs = list(outs)
+            self.training = False
+            self.device = "cpu"
+
+        def eval(self):
+            return self
+
+        def generate(self, **kwargs):
+            return torch.cat([kwargs["input_ids"], torch.tensor([[1]] * kwargs["input_ids"].shape[0])], dim=1)
+
+    class ScriptedTok:
+        padding_side = "right"
+        pad_token = "<p>"
+        pad_token_id = 0
+        eos_token = "<e>"
+
+        def __init__(self, batches):
+            self._batches = iter(batches)
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            return "P"
+
+        def __call__(self, texts, return_tensors=None, padding=False, add_special_tokens=False):
+            return DummyBatch(input_ids=torch.tensor([[1]] * len(texts)))
+
+        def batch_decode(self, ids, skip_special_tokens=True):
+            return next(self._batches)
+
+    searched = []
+    cfg = Config(run_id="r", max_turns_proposer=2, max_turns_solver=2, max_new_tokens_per_turn=16)
+
+    trajs = run_trajectories(
+        ScriptedModel([]),
+        ScriptedTok([["</think><question>Who founded the observatory in 1924?"]]),
+        SimpleNamespace(search=lambda qs, topk=3: searched.extend(qs) or [[] for _ in qs]),
+        ["p"], "proposer", cfg,
+    )
+    assert trajs[0].text.count("<question>") == 1
+    assert trajs[0].format_valid is True
+
+    trajs_attr = run_trajectories(
+        ScriptedModel([]),
+        ScriptedTok([
+            ['</think><search what="bad"></search>'],
+            ["<answer>Paris</answer>"],
+        ]),
+        SimpleNamespace(search=lambda qs, topk=3: searched.extend(qs) or [[] for _ in qs]),
+        ["q"], "solver", cfg,
+    )
+    assert searched == []
+    assert trajs_attr[0].turns_used == 0
+    assert trajs_attr[0].text.count("<think>") == 2
+    assert trajs_attr[0].text.endswith("</answer>")
+
+    trajs_think = run_trajectories(
+        ScriptedModel([]),
+        ScriptedTok([
+            ["incomplete reasoning"],
+            ["Paris</answer>"],
+        ]),
+        SimpleNamespace(search=lambda qs, topk=3: [[] for _ in qs]),
+        ["q"], "solver", cfg,
+    )
+    assert trajs_think[0].format_valid is True
+    assert trajs_think[0].text.count("<think>") == 2
+    assert trajs_think[0].text.count("</think>") == 2
+
+    trajs_fake_info = run_trajectories(
+        ScriptedModel([]),
+        ScriptedTok([["</think><information>hallucinated</information><answer>Paris</answer>"]]),
+        SimpleNamespace(search=lambda qs, topk=3: [[] for _ in qs]),
+        ["q"], "solver", cfg,
+    )
+    assert trajs_fake_info[0].info_spans == []
+    assert trajs_fake_info[0].format_valid is False
