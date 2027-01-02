@@ -2,6 +2,8 @@
 
 This `docs/` folder documents the full `minissp` codebase (`https://github.com/pranathitaddi/minissp.git`), compares the `main` branch against `origin/kaggle-notebook`, cross-checks the provided presentation deck (`Search Self-Play (SSP).pdf`), catalogs every bug and loophole found in the source code, deeply analyzes the **weak proposer / question maker**, and gives concrete fixes and a prioritized roadmap.
 
+> **v1.0 update note:** Documents `01`–`06` below capture the historical pre-`v1.0` codebase audit prior to the 3B-only refactor and CPU Web UI (`build.py`, `run.py`, `minissp/wiki_api.py`, and `minissp/ollama_backend.py`). See the root [README.md](../README.md) for current `v1.0` usage and `v6` 3B QLoRA / `v5` 1.5B results.
+
 > **Scope note:** All analysis in these docs reflects the repository state inspected at:
 > - `main` (`2c85699`, 2026-09-17) — currently checked out working tree
 > - `origin/kaggle-notebook` (`6b39afe`, 2026-11-11) — 2 commits ahead of `main` (not yet merged)

@@ -66,6 +66,23 @@ Evaluated on 300 held-out questions (150 NQ + 150 HotpotQA), greedy decode, 4-bi
 
 ---
 
+## ⚖️ Research Paper vs. Our Model
+
+> **Hardware Constraint Context:** Designed to run within free-tier compute (**Kaggle GPU `T4 × 2`** for training, **CPU-only** for Web UI inference). Only training trends are directly comparable to the paper, not absolute accuracy.
+
+| Dimension | Original Paper (Lu et al., ICLR 2026) | Our Model (`minissp` `v1.0` / `v6`) |
+| --- | --- | --- |
+| **Policy Model** | `7B–32B` parameter models | `Qwen2.5-3B-Instruct`, 4-bit NF4 QLoRA (`r=16`, `α=32`) |
+| **Judge Model** | `32B` parameter evaluator model | `Qwen2.5-3B-Instruct`, frozen 4-bit NF4 |
+| **Retrieval Corpus** | Full `21M`-passage corpus | `125,164`-passage scoped `wiki-18` (training) · Live Wikipedia API, `0 VRAM` (Web UI) |
+| **Batch Size / Step** | `256` trajectories per update | `batch_answers = 8`, `n_solver = 4` (`8` proposer + `32` solver rollouts) |
+| **Search Depth** | `10` search turns per trajectory | `3` search turns per trajectory |
+| **Hardware Scale** | Multi-GPU distributed compute cluster | Free-tier Kaggle GPU `T4 × 2` (training) · CPU-only `Q4_K_M` GGUF (inference) |
+
+*Despite a `~2.3×–10.7×` parameter reduction (`~20×` in the earlier `v5` `1.5B` baseline) and `~168×` corpus compression (`21M → 125,164`), the closed-loop self-play RL dynamics transfer cleanly (`v5`: `22.3% → 43.0%`, `p = 3.26 × 10⁻¹¹`; `v6`: `7×` more fresh RAG-verified proposer questions `5 → 35`).*
+
+---
+
 ## 🏋️ Train Your Own (Free Kaggle T4×2)
 
 1. Create a free API token at `https://www.kaggle.com/settings` → **API** → **Create New Token** (save to `~/.kaggle/access_token` or `~/.kaggle/kaggle.json`) and verify your phone number so **Internet** can be enabled.
@@ -79,5 +96,5 @@ Evaluated on 300 held-out questions (150 NQ + 150 HotpotQA), greedy decode, 4-bi
 
 ## Credits
 
-- Based on **Search Self-Play** (Lu et al., arXiv:2510.18821 / ICLR 2026)(IIT Kharagpur CS60021).
+- Based on **Search Self-Play** (Lu et al., arXiv:2510.18821 / ICLR 2026).
 - Maintained in this fork at [Tanmay-Patel-ap/minissp](https://github.com/Tanmay-Patel-ap/minissp.git).

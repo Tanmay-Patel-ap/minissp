@@ -404,11 +404,12 @@ def test_replay_buffer_respects_maxlen():
 
 
 def _peft_toy():
-    from peft import LoraConfig, get_peft_model
-
+    peft = pytest.importorskip("peft")
     torch.manual_seed(0)
-    return get_peft_model(ToyLM(vocab=16, hidden=8),
-                          LoraConfig(r=4, lora_alpha=8, target_modules=["proj"]))
+    return peft.get_peft_model(
+        ToyLM(vocab=16, hidden=8),
+        peft.LoraConfig(r=4, lora_alpha=8, target_modules=["proj"]),
+    )
 
 
 def test_compute_update_trains_in_train_mode_and_restores_eval_mode():

@@ -17,7 +17,10 @@ import random
 import pytest
 import torch
 import torch.nn as nn
-from peft import LoraConfig, get_peft_model
+
+peft = pytest.importorskip("peft")
+LoraConfig = peft.LoraConfig
+get_peft_model = peft.get_peft_model
 
 from minissp.runtime import (
     METRICS_COLUMNS,

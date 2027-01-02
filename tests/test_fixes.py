@@ -607,15 +607,37 @@ def test_wiki_retriever_and_ui_modules(monkeypatch):
     try:
         html = opener.open(f"http://127.0.0.1:{port}/").read().decode("utf-8")
         assert "minissp" in html
-        info = json.loads(opener.open(f"http://127.0.0.1:{port}/api/info").read())
+        with opener.open(f"http://127.0.0.1:{port}/api/info") as resp:
+            assert resp.version == 11
+            assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+            assert resp.headers.get("Content-Security-Policy")
+            info = json.loads(resp.read())
         assert info["backend"] == "ollama" and "Wikipedia" in info["retriever"]
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/run",
             data=json.dumps({"role": "solver", "input": "Capital of France?", "turns": 2}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
         )
         res = json.loads(opener.open(req).read())
         assert res["final"] == "Paris" and res["format_valid"] is True and res["turns_used"] == 1
+        for bad_hdrs, bad_body, want in [
+            ({"Content-Type": "application/json", "Origin": "https://evil.example"}, b'{"role":"solver","input":"hi"}', 403),
+            ({"Content-Type": "application/json"}, b"{bad", 400),
+        ]:
+            r = urllib.request.Request(f"http://127.0.0.1:{port}/api/run", data=bad_body, headers=bad_hdrs)
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                opener.open(r)
+            assert exc.value.code == want
+        import socket
+        for raw_req, want_code in [
+            (b"POST /api/run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n", b"400"),
+            (b"POST /api/run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n", b"400"),
+            (b"POST /api/run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n", b"413"),
+        ]:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                sock.sendall(raw_req)
+                first = sock.recv(256).splitlines()[0]
+                assert want_code in first
     finally:
         srv.shutdown()
         srv.server_close()

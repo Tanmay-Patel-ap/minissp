@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 import time
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +16,11 @@ from minissp.rollout import traj_tag
 from minissp.wiki_api import WikiRetriever
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".minissp_ui.json"
+MAX_BODY_BYTES = 64 * 1024
+CSP_HEADER = (
+    "default-src 'self'; script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+)
 
 HTML = """<!doctype html>
 <html lang="en">
@@ -156,19 +163,27 @@ class LlamaCppClient:
         from llama_cpp import Llama
 
         self.model = model_path
+        self._lock = threading.Lock()
         self._llm = Llama(model_path=model_path, n_ctx=n_ctx, n_gpu_layers=0, verbose=False)
 
     def generate(self, prompt: str, *, temperature: float = 0.0,
                  max_new_tokens: int = 256, stop: list[str] | None = None,
                  num_ctx: int = 4096, raw: bool = True) -> str:
-        out = self._llm(
-            prompt,
-            max_tokens=max_new_tokens,
-            temperature=temperature,
-            stop=stop or [],
-            echo=False,
-        )
+        with self._lock:
+            out = self._llm(
+                prompt,
+                max_tokens=max_new_tokens,
+                temperature=temperature,
+                stop=stop or [],
+                echo=False,
+            )
         return out["choices"][0]["text"]
+
+
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def _load_ui_config() -> dict:
@@ -188,16 +203,38 @@ def _make_client(ui_cfg: dict):
 
 def _make_handler(ui_cfg: dict, client, retriever: WikiRetriever):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, fmt: str, *args) -> None:
             return
 
-        def _send_json(self, code: int, payload: dict) -> None:
-            raw = json.dumps(payload).encode("utf-8")
+        def _write_response(self, code: int, content_type: str, raw: bytes,
+                            close: bool = False) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", CSP_HEADER)
+            if close:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def _send_json(self, code: int, payload: dict, close: bool = False) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self._write_response(code, "application/json; charset=utf-8", raw, close=close)
+
+        def _origin_allowed(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            parsed = urllib.parse.urlsplit(origin)
+            host = (self.headers.get("Host") or "").lower()
+            return parsed.scheme in ("http", "https") and parsed.netloc.lower() == host
 
         def do_GET(self) -> None:
             if self.path == "/api/info":
@@ -209,28 +246,43 @@ def _make_handler(ui_cfg: dict, client, retriever: WikiRetriever):
                 })
                 return
             if self.path in ("/", "/index.html"):
-                raw = HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                self._write_response(200, "text/html; charset=utf-8", HTML.encode("utf-8"))
                 return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
             if self.path != "/api/run":
-                self._send_json(404, {"error": "not found"})
+                self._send_json(404, {"error": "not found"}, close=True)
+                return
+            if not self._origin_allowed():
+                self._send_json(403, {"error": "forbidden origin"}, close=True)
+                return
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len) if raw_len is not None else -1
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"}, close=True)
+                return
+            if length < 0:
+                self._send_json(400, {"error": "invalid Content-Length"}, close=True)
+                return
+            if length > MAX_BODY_BYTES:
+                self._send_json(413, {"error": "request body too large"}, close=True)
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("JSON object required")
                 role = body.get("role", "solver")
-                text = (body.get("input") or "").strip()
+                text = (body.get("input") or "").strip() if isinstance(body.get("input"), str) else ""
                 turns_cap = max(1, min(3, int(body.get("turns", 2))))
-                if role not in ("solver", "proposer") or not text:
-                    self._send_json(400, {"error": "invalid role or empty input"})
-                    return
+            except (UnicodeDecodeError, ValueError, TypeError):
+                self._send_json(400, {"error": "malformed JSON request"}, close=True)
+                return
+            if role not in ("solver", "proposer") or not text:
+                self._send_json(400, {"error": "invalid role or empty input"})
+                return
+            try:
                 prompt = (
                     solver_prompt(text)
                     if role == "solver"
@@ -272,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Warning: Ollama server not reachable. Start it with `ollama serve` or install Ollama.")
     client = _make_client(ui_cfg)
     retriever = WikiRetriever()
-    server = ThreadingHTTPServer((args.host, args.port), _make_handler(ui_cfg, client, retriever))
+    server = _Server((args.host, args.port), _make_handler(ui_cfg, client, retriever))
     url = f"http://{args.host}:{args.port}/"
     print(f"minissp Web UI running at {url} ({ui_cfg.get('backend')}: {ui_cfg.get('model')})")
     if not args.no_browser:

@@ -21,6 +21,7 @@ models/
 kaggle.json
 access_token
 benchmark_guide.md
+benchmark_test/
 .DS_Store
 Thumbs.db
 Search Self-Play
