@@ -539,3 +539,83 @@ def test_v5_prompt_and_rollout_fixes():
     )
     assert trajs_fake_info[0].info_spans == []
     assert trajs_fake_info[0].format_valid is False
+
+
+def test_wiki_retriever_and_ui_modules(monkeypatch):
+    import io
+    import json
+    import urllib.request
+
+    import build
+    import run as ui_run
+    from minissp.wiki_api import WikiRetriever
+
+    calls = []
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=15.0):
+        if isinstance(req, str):
+            return FakeResp(b"{}")
+        calls.append((req.full_url, req.get_header("User-agent")))
+        payload = {"query": {"pages": [
+            {"pageid": 2, "title": "Second", "index": 2, "extract": "Second extract."},
+            {"pageid": 1, "title": "First", "index": 1, "extract": "First extract."},
+        ]}}
+        return FakeResp(json.dumps(payload).encode("utf-8"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(urllib.request, "urlopen", fake_urlopen)
+        wr = WikiRetriever()
+        hits = wr.search(["Paris"], topk=2)[0]
+        assert [h["title"] for h in hits] == ["First", "Second"]
+        assert calls[0][1].startswith("minissp/")
+        hits_cached = wr.search(["paris"], topk=2)[0]
+        assert hits_cached == hits and len(calls) == 1
+        assert wr.search([""], topk=2) == [[]]
+        assert build.POLICY_NAME == "Qwen/Qwen2.5-3B-Instruct"
+        assert build.main(["--check"]) == 0
+    assert ui_run._make_client({"backend": "ollama", "model": "qwen2.5:3b-instruct"}).model == "qwen2.5:3b-instruct"
+
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    stub_client = SimpleNamespace(
+        generate=lambda p, **kw: (
+            "<think>search</think><search>Paris</search>"
+            if "\n<information>\n" not in p
+            else "<think>done</think><answer>Paris</answer>"
+        )
+    )
+    stub_wiki = SimpleNamespace(
+        last_error=None,
+        search=lambda qs, topk=3: [[{"id": "1", "title": "Paris", "text": "Paris is the capital of France.", "score": 1.0}]],
+    )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ui_run._make_handler(
+        {"backend": "ollama", "model": "qwen2.5:3b-instruct", "source": "pretrained"},
+        stub_client, stub_wiki,
+    ))
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        html = opener.open(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+        assert "minissp" in html
+        info = json.loads(opener.open(f"http://127.0.0.1:{port}/api/info").read())
+        assert info["backend"] == "ollama" and "Wikipedia" in info["retriever"]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/run",
+            data=json.dumps({"role": "solver", "input": "Capital of France?", "turns": 2}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        res = json.loads(opener.open(req).read())
+        assert res["final"] == "Paris" and res["format_valid"] is True and res["turns_used"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()

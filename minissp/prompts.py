@@ -3,8 +3,8 @@ from __future__ import annotations
 import re
 
 TAGS = ("think", "search", "information", "answer", "question")
-_YESNO_LINE_RE = re.compile(
-    r"^(?:Question\s+\d+:\s*)?(?:is|are|was|were|did|does|do|can|could|should|would|has|have|had)\b",
+YESNO_RE = re.compile(
+    r"^(?:is|are|was|were|did|does|do|can|could|should|would|has|have|had)\b",
     re.IGNORECASE,
 )
 
@@ -83,11 +83,8 @@ Begin now with <think>.\
 def _clean_style_examples(examples: str) -> str:
     kept = []
     for raw in examples.splitlines():
-        line = raw.strip()
-        if not line or _YESNO_LINE_RE.search(line):
-            continue
-        line = re.sub(r"^Question\s+\d+:\s*", "", line)
-        if line:
+        line = re.sub(r"^Question\s+\d+:\s*", "", raw.strip())
+        if line and not YESNO_RE.search(line):
             kept.append(f"Question {len(kept) + 1}: {line}")
     return "\n".join(kept)
 

@@ -25,6 +25,7 @@ from minissp.runtime import (
     gpu_name,
     index_sha,
     load_checkpoint,
+    read_jsonl,
     read_latest,
     restore_rng_state,
     save_checkpoint,
@@ -231,23 +232,17 @@ class ReplayBuffer:
 
 def build_policy(cfg: Config, device: str = "cuda", adapter_dir: str | Path | None = None,
                  wrap_lora: bool = True):
-    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(cfg.policy_name, padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     if cfg.policy_4bit and device == "cuda":
-        from transformers import BitsAndBytesConfig
-        quant_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.float16,
-        )
+        from minissp.judge import build_nf4_config
+
         base = AutoModelForCausalLM.from_pretrained(
             cfg.policy_name,
-            quantization_config=quant_config,
+            quantization_config=build_nf4_config(double_quant=True),
             device_map=device,
         )
     else:
@@ -259,6 +254,9 @@ def build_policy(cfg: Config, device: str = "cuda", adapter_dir: str | Path | No
     if not wrap_lora and adapter_dir is None:
         base.eval()
         return base, tok
+
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+
     if cfg.policy_4bit and device == "cuda":
         base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
     else:
@@ -399,11 +397,6 @@ def _compute_update(model, optimizer, scaler, samples, cfg, micro_batch,
         optimizer.step()
     optimizer.zero_grad(set_to_none=True)
     return {"loss": loss_sum, "kl": kl_sum, "grad_norm": float(grad_norm), "skipped": False, "skip_reason": "none"}
-
-
-def _read_jsonl(path) -> list[dict]:
-    with open(path, "r", encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
 
 
 class Trainer:
@@ -714,7 +707,7 @@ def main(argv: list[str] | None = None) -> None:
     cfg = config_from_namespace(args)
 
     from minissp import eval as eval_mod
-    from minissp.judge import Judge
+    from minissp.judge import build_judge
     from minissp.retrieval import Retriever
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -733,15 +726,11 @@ def main(argv: list[str] | None = None) -> None:
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=cfg.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
     retriever = Retriever(index_dir, cfg.embed_name).load()
-    if cfg.judge_backend == "ollama":
-        from minissp.ollama_backend import OllamaJudge
-        judge = OllamaJudge(model=cfg.ollama_model, base_url=cfg.ollama_url)
-    else:
-        judge = Judge(cfg.judge_name, device=cfg.judge_device or device).load()
+    judge = build_judge(cfg, device)
 
-    trainer = Trainer(cfg, run_dir, model, tok, retriever, judge, _read_jsonl(args.answers),
+    trainer = Trainer(cfg, run_dir, model, tok, retriever, judge, read_jsonl(args.answers),
                       optimizer=optimizer, scaler=scaler, index_dir=index_dir)
-    eval_rows = _read_jsonl(args.eval_file)
+    eval_rows = read_jsonl(args.eval_file)
 
     if ckpt is not None:
         if ckpt["optimizer"] is not None:

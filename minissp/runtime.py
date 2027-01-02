@@ -354,3 +354,14 @@ def gpu_name() -> str:
     except Exception:
         pass
     return "cpu"
+
+
+def read_jsonl(path: str | Path, limit: int | None = None) -> list[dict]:
+    rows: list[dict] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+            if limit is not None and len(rows) >= limit:
+                break
+    return rows

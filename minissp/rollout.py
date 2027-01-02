@@ -11,11 +11,13 @@ from pathlib import Path
 from minissp.prompts import (
     TAGS,
     TERMINAL_TAG_BY_ROLE,
+    YESNO_RE,
     get_proposer_prompt,
     solver_prompt,
     wrapup_nudge,
 )
 from minissp.retrieval import format_information
+from minissp.runtime import read_jsonl
 
 TERMINAL_TAGS = ("answer", "question")
 STOP_STRINGS = ["</search>", "</answer>", "</question>"]
@@ -28,10 +30,6 @@ _SELF_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _DANGLING_START_RE = re.compile(r"^(?:he|she|it|they|his|her|their|this|that)\b", re.IGNORECASE)
-_YESNO_RE = re.compile(
-    r"^(?:is|are|was|were|did|does|do|can|could|should|would|has|have|had)\b",
-    re.IGNORECASE,
-)
 _STOPWORDS = frozenset({
     "the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "by",
     "new", "united", "states", "city", "county", "state", "university", "college",
@@ -292,7 +290,7 @@ def rule_filter(
     na = norm_strict(answer)
     if na and _contains_phrase(na, nq):
         return False, "answer_in_question"
-    if _YESNO_RE.search(question.strip()) and na not in ("yes", "no"):
+    if YESNO_RE.search(question.strip()) and na not in ("yes", "no"):
         return False, "yes_no_question"
 
     if not allow_partial_answer_leak and na:
@@ -438,17 +436,6 @@ def rag_verify_batch(
     return verified
 
 
-def _read_jsonl(path: Path, limit: int | None = None) -> list[dict]:
-    rows = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                rows.append(json.loads(line))
-            if limit is not None and len(rows) >= limit:
-                break
-    return rows
-
-
 def _print_vram(label: str) -> None:
     try:
         import torch
@@ -462,16 +449,17 @@ def _print_vram(label: str) -> None:
 
 def _smoke(args: argparse.Namespace) -> None:
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from minissp.config import Config
-    from minissp.judge import Judge
+    from minissp.judge import build_judge
     from minissp.retrieval import Retriever
+    from minissp.train import build_policy
 
     cfg = Config(
         run_id=args.run_id,
         policy_name=args.policy_name,
         policy_4bit=args.policy_4bit,
+        judge_device=args.judge_device,
         noise_docs=args.noise_docs,
         proposer_prompt_version=args.proposer_prompt_version,
         judge_backend=args.judge_backend,
@@ -481,39 +469,19 @@ def _smoke(args: argparse.Namespace) -> None:
     rng = random.Random(cfg.seed)
     data_dir = Path(args.data_dir)
     index_dir = args.index_dir or str(Path(cfg.drive_root) / "index")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    tok = AutoTokenizer.from_pretrained(cfg.policy_name, padding_side="left")
-    if cfg.policy_4bit and torch.cuda.is_available():
-        from transformers import BitsAndBytesConfig
-        quant_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.float16,
-        )
-        model = AutoModelForCausalLM.from_pretrained(
-            cfg.policy_name, quantization_config=quant_config, device_map="cuda",
-        )
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            cfg.policy_name, torch_dtype=torch.float16,
-            device_map="cuda" if torch.cuda.is_available() else "cpu",
-        )
-    model.eval()
+    model, tok = build_policy(cfg, device=device, wrap_lora=False)
     _print_vram("policy")
 
-    if cfg.judge_backend == "ollama":
-        from minissp.ollama_backend import OllamaJudge
-        judge = OllamaJudge(model=cfg.ollama_model, base_url=cfg.ollama_url)
-    else:
-        judge = Judge(cfg.judge_name, device=args.judge_device or ("cuda" if torch.cuda.is_available() else "cpu")).load()
+    judge = build_judge(cfg, device)
     _print_vram("judge")
 
     retriever = Retriever(index_dir, cfg.embed_name).load()
     _print_vram("retriever")
 
-    eval_rows = _read_jsonl(data_dir / "eval_toy.jsonl", limit=args.n)
-    answer_rows = _read_jsonl(data_dir / "answers_toy.jsonl", limit=args.n)
+    eval_rows = read_jsonl(data_dir / "eval_toy.jsonl", limit=args.n)
+    answer_rows = read_jsonl(data_dir / "answers_toy.jsonl", limit=args.n)
 
     solver_trajs = run_trajectories(model, tok, retriever, [solver_prompt(r["question"]) for r in eval_rows], "solver", cfg)
     proposer_trajs = run_trajectories(
@@ -583,8 +551,8 @@ def main() -> None:
     parser.add_argument("--ollama-model", dest="ollama_model", default="qwen2.5:3b-instruct")
     parser.add_argument("--proposer-prompt-version", dest="proposer_prompt_version", default="v2", choices=["v1", "v2"])
     parser.add_argument("--noise-docs", dest="noise_docs", type=int, default=2)
-    parser.add_argument("--policy-name", dest="policy_name", default="Qwen/Qwen2.5-1.5B-Instruct")
-    parser.add_argument("--policy-4bit", dest="policy_4bit", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--policy-name", dest="policy_name", default="Qwen/Qwen2.5-3B-Instruct")
+    parser.add_argument("--policy-4bit", dest="policy_4bit", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if not args.smoke:
         parser.error("nothing to do; pass --smoke")

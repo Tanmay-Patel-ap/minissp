@@ -42,7 +42,7 @@ def test_minimal_construction():
 def test_t4_defaults():
     cfg = Config(run_id="t4-smoke")
     assert cfg.seed == 0
-    assert cfg.policy_name == "Qwen/Qwen2.5-1.5B-Instruct"
+    assert cfg.policy_name == "Qwen/Qwen2.5-3B-Instruct"
     assert cfg.judge_name == "Qwen/Qwen2.5-3B-Instruct"
     assert cfg.embed_name == "intfloat/e5-base-v2"
     assert cfg.judge_device == ""

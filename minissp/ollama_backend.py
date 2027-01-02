@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -8,6 +11,37 @@ from minissp.judge import _ABSTENTION_ANSWERS, parse_answer, parse_verdict
 from minissp.prompts import judge_prompt, rag_solver_prompt, wrapup_nudge
 from minissp.retrieval import format_information
 from minissp.rollout import STOP_STRINGS, Traj, _last_tag_body, parse, terminal_tag_for_role
+
+
+def ollama_running(base_url: str = "http://localhost:11434", timeout: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=timeout):
+            return True
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return False
+
+
+def ensure_ollama_server(base_url: str = "http://localhost:11434", timeout: float = 12.0):
+    if ollama_running(base_url):
+        return True, None
+    exe = shutil.which("ollama")
+    if not exe:
+        return False, None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [exe, "serve"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if ollama_running(base_url):
+            return True, proc
+        if proc.poll() is not None:
+            return False, None
+        time.sleep(0.4)
+    return ollama_running(base_url), proc
 
 
 class OllamaClient:
@@ -142,6 +176,7 @@ def run_ollama_trajectories(
     cfg,
     *,
     temperature: float = 0.7,
+    prefill: str = "",
 ) -> list[Traj]:
     terminal = terminal_tag_for_role(role)
     max_turns = cfg.max_turns_proposer if role == "proposer" else cfg.max_turns_solver
@@ -149,7 +184,7 @@ def run_ollama_trajectories(
 
     trajs: list[Traj] = []
     for prompt in prompts:
-        completion = ""
+        completion = prefill
         info_spans: list[tuple[int, int]] = []
         docs_seen: list[dict] = []
         searches_used = 0
@@ -168,8 +203,7 @@ def run_ollama_trajectories(
 
             if tail.endswith(f"</{terminal}>"):
                 break
-            if tail.endswith("</search>") and searches_used < max_turns:
-                query = _last_tag_body(completion, "search")
+            if tail.endswith("</search>") and searches_used < max_turns and (query := _last_tag_body(completion, "search")):
                 searches_used += 1
                 docs = retriever.search([query], topk=cfg.topk)[0]
                 block = f"\n<information>\n{format_information(docs, max_words=max_doc_words)}\n</information>\n"
@@ -184,6 +218,8 @@ def run_ollama_trajectories(
                 break
 
         turns, ok = parse(completion, terminal_tag=terminal)
+        if sum(1 for t in turns if t.kind == "information") != len(info_spans):
+            ok = False
         trajs.append(Traj(
             text=completion,
             info_spans=info_spans,

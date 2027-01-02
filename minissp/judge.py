@@ -45,6 +45,25 @@ def parse_answer(text: str, allow_plain: bool = False) -> str:
     return ""
 
 
+def build_nf4_config(double_quant: bool = True):
+    import torch
+    from transformers import BitsAndBytesConfig
+
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=double_quant,
+        bnb_4bit_compute_dtype=torch.float16,
+    )
+
+
+def build_judge(cfg, device: str):
+    if cfg.judge_backend == "ollama":
+        from minissp.ollama_backend import OllamaJudge
+        return OllamaJudge(model=cfg.ollama_model, base_url=cfg.ollama_url)
+    return Judge(cfg.judge_name, device=cfg.judge_device or device).load()
+
+
 class Judge:
     def __init__(self, name: str = "Qwen/Qwen2.5-3B-Instruct", device: str = "cuda",
                  max_batch: int = 8) -> None:
@@ -61,14 +80,9 @@ class Judge:
         if self.is_loaded():
             return self
 
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        quant_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
-        )
+        quant_config = build_nf4_config(double_quant=False)
         self.tok = AutoTokenizer.from_pretrained(self.name, padding_side="left")
         if self.tok.pad_token is None:
             self.tok.pad_token = self.tok.eos_token

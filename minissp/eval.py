@@ -11,6 +11,7 @@ from minissp.data import EVAL_TOY_PATH
 from minissp.judge import JudgeParseError
 from minissp.prompts import solver_prompt
 from minissp.rollout import run_trajectories, traj_tag
+from minissp.runtime import read_jsonl
 
 BOOTSTRAP_RESAMPLES = 1000
 EVAL_BATCH = 16
@@ -150,11 +151,6 @@ def run(model, tok, retriever, judge, cfg, eval_rows: list[dict],
     return result
 
 
-def _read_jsonl(path) -> list[dict]:
-    with open(path, "r", encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m minissp.eval")
     add_config_args(parser)
@@ -179,7 +175,7 @@ def main(argv: list[str] | None = None) -> None:
     cfg = config_from_namespace(args)
     import torch
 
-    from minissp.judge import Judge
+    from minissp.judge import build_judge
     from minissp.retrieval import Retriever
     from minissp.runtime import checkpoint_dir, verify_manifest
     from minissp.train import build_policy
@@ -195,13 +191,9 @@ def main(argv: list[str] | None = None) -> None:
 
     model, tok = build_policy(cfg, device=device, adapter_dir=adapter_dir, wrap_lora=(args.step > 0))
     retriever = Retriever(index_dir, cfg.embed_name).load()
-    if cfg.judge_backend == "ollama":
-        from minissp.ollama_backend import OllamaJudge
-        judge = OllamaJudge(model=cfg.ollama_model, base_url=cfg.ollama_url)
-    else:
-        judge = Judge(cfg.judge_name, device=cfg.judge_device or device).load()
+    judge = build_judge(cfg, device)
 
-    result = run(model, tok, retriever, judge, cfg, _read_jsonl(args.eval_file), step=args.step, run_dir=run_dir)
+    result = run(model, tok, retriever, judge, cfg, read_jsonl(args.eval_file), step=args.step, run_dir=run_dir)
     print(
         f"[eval] step {result['step']}  acc={result['acc']:.3f} "
         f"(if_valid={result['acc_if_format_valid']:.3f}) "

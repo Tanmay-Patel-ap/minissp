@@ -8,8 +8,8 @@ from dataclasses import dataclass
 class Config:
     run_id: str
     seed: int = 0
-    policy_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
-    policy_4bit: bool = False
+    policy_name: str = "Qwen/Qwen2.5-3B-Instruct"
+    policy_4bit: bool = True
     judge_name: str = "Qwen/Qwen2.5-3B-Instruct"
     embed_name: str = "intfloat/e5-base-v2"
     judge_device: str = ""

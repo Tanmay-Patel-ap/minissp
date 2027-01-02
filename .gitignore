@@ -1,14 +1,27 @@
 __pycache__/
+*.pyc
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
 .venv/
 wheels/
 reference/**/__pycache__/
-data/train.jsonl
-data/test.jsonl
-data/corpus_scoped.jsonl
+data/*.jsonl
+data/corpus_ids.json
+data/manifest.json
 index/
 runs/
+models/
+*.gguf
+*.safetensors
+*.pt
+*.bin
+.minissp_ui.json
+.env
+kaggle.json
+access_token
 benchmark_guide.md
+.DS_Store
+Thumbs.db
+Search Self-Play
 
